@@ -21,7 +21,9 @@ other with stock and cash), so a small penalty on total position size picks the
 simplest of the equivalent answers.
 
 Outside the drawn range the payoff is held flat, so a portfolio cannot win by
-doing something extreme off the edge of the chart.
+doing something extreme off the edge of the chart. It turns flat at the first
+listed strike past each end (keeping the drawing's last slope until then), since
+a portfolio can only bend at a strike.
 """
 
 from __future__ import annotations
@@ -127,8 +129,26 @@ def replicate(
     far = 3.0 * max(high, float(strikes.max()))
     nodes = np.unique(np.concatenate([[0.0], strikes, xs, [far]]))
 
+    # Off the chart the payoff turns flat, but only from the first listed strike past each
+    # end: a portfolio can only bend at a strike, so an end between strikes carries on at
+    # its last slope until the next one. Flattening right at the end would cost accuracy
+    # inside the chart for a choice the drawing never made.
+    ext_x, ext_y = xs, ys
+    beyond_high = strikes[strikes > high]
+    if beyond_high.size and np.any(xs < high):
+        i = np.flatnonzero(xs < high)[-1]
+        edge = float(beyond_high.min())
+        ext_x = np.append(ext_x, edge)
+        ext_y = np.append(ext_y, ys[-1] + (ys[-1] - ys[i]) / (high - xs[i]) * (edge - high))
+    beyond_low = strikes[strikes < low]
+    if beyond_low.size and np.any(xs > low):
+        j = np.flatnonzero(xs > low)[0]
+        edge = float(beyond_low.max())
+        ext_x = np.insert(ext_x, 0, edge)
+        ext_y = np.insert(ext_y, 0, ys[0] - (ys[j] - ys[0]) / (xs[j] - low) * (low - edge))
+
     def target_at(prices):
-        return np.interp(prices, xs, ys)  # flat beyond the drawn ends
+        return np.interp(prices, ext_x, ext_y)  # flat beyond the first strike past each end
 
     # Instruments: payoff at each node, slope beyond the last node, price today.
     names, payoffs, slopes, costs = [], [], [], []

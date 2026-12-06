@@ -47,6 +47,29 @@ def test_a_line_held_flat_beyond_the_drawing_is_a_call_spread_not_stock():
     np.testing.assert_allclose(holding_payoff(result.holdings, fine), np.clip(fine, 130, 200) - 166.0, atol=1e-6)
 
 
+def test_a_drawing_that_ends_between_strikes_still_slopes_to_the_next_strike():
+    """The site's chart ends between strikes. A line still rising at the right edge goes on
+    rising to the next strike and only then turns flat, so it is built exactly: a call
+    spread, one more call, and that call sold back at the first strike past the chart (or
+    the put twins of those calls)."""
+    xs = np.linspace(132.5, 197.5, 53)
+    ys = np.select([xs <= 155, xs <= 175, xs <= 190], [-6.0, xs - 161.0, 14.0], 14.0 + (xs - 190.0))
+    result = run(xs, ys)
+    assert result.max_error < 1e-6
+    fine = np.linspace(100, 260, 321)
+    held = np.interp(np.clip(fine, 130, 200), np.concatenate([[130], xs, [200]]), np.concatenate([[-6], ys, [24]]))
+    np.testing.assert_allclose(holding_payoff(result.holdings, fine), held, atol=1e-6)
+
+
+def test_a_straddle_drawn_to_both_edges_is_exact_and_bounded():
+    xs = np.linspace(132.5, 197.5, 53)
+    result = run(xs, np.abs(xs - 165.0) - 10.0)
+    assert result.max_error < 1e-6
+    options = {(h.kind, h.strike): round(h.quantity, 6) for h in result.holdings if h.kind in ("call", "put")}
+    legs = sum(abs(q) for q in options.values())
+    assert legs == pytest.approx(4.0, abs=1e-6)  # the straddle plus one wing past each edge
+
+
 def test_a_tent_is_a_butterfly_and_costs_its_model_price():
     xs = [130, 160, 165, 170, 200]
     ys = [0, 0, 5, 0, 0]
