@@ -17,8 +17,10 @@ cheapest    Which portfolio is never worse than the drawing, for the least money
             Its payoff must be at or above the drawn one everywhere.
 
 Calls and puts at one strike are redundant (put-call parity turns one into the
-other with stock and cash), so a small penalty on total position size picks the
-simplest of the equivalent answers.
+other with stock and cash), so a small penalty on total position size (cash is
+free) picks the simplest of the equivalent answers, and smaller tie-breaks then
+prefer out-of-the-money options and fewer puts, so the answer comes in whole
+contracts, written the way traders write it, rather than a call/put mix.
 
 Outside the drawn range the payoff is held flat, so a portfolio cannot win by
 doing something extreme off the edge of the chart. It turns flat at the first
@@ -39,6 +41,13 @@ from .chain import default_strikes, model_chain, strike_step
 
 MODES = ("match", "cheapest")
 SIMPLICITY = 1e-4  # weight on total position size: only breaks ties
+# Calls and puts at one strike are interchangeable, so equally simple answers can mix them in
+# any proportion (0.78 calls and 1.22 puts). Two smaller tie-breaks pick one the way traders
+# write it: options out of the money (puts below spot, calls above), then fewer puts. So a
+# drawn straddle is a call and a put, a tent an iron butterfly. Both are far below
+# SIMPLICITY, so they never add a position.
+IN_THE_MONEY = 1e-5
+PUT = 1e-6
 MAX_QUANTITY = 100.0  # per share, for any single instrument
 LEG_LIMIT_BOUND = 25.0  # per share, for positions chosen under a leg limit (a tighter bound solves faster)
 
@@ -181,7 +190,13 @@ def replicate(
     def blocks(matrix):
         return np.hstack([matrix, -matrix])
 
-    size_penalty = SIMPLICITY * np.ones(2 * n)
+    def in_the_money(kind, strike):
+        return (kind == "call" and strike < spot) or (kind == "put" and strike > spot)
+
+    preference = np.array([(IN_THE_MONEY if in_the_money(kind, k) else 0.0) + (PUT if kind == "put" else 0.0) for kind, k, _ in names])
+    size_penalty = SIMPLICITY * np.ones(2 * n) + np.concatenate([preference, preference])
+    # Cash is free: counting it would trade calls for puts (0.78 and 1.22) to shave dollars of cash.
+    size_penalty[n - 1] = size_penalty[2 * n - 1] = 0.0
     a_ub, b_ub, a_eq, b_eq = [], [], [], []
     # Beyond the last node the payoff stays flat, like the drawing.
     a_eq.append(np.concatenate([blocks(slope[None, :])[0], [0.0]]))

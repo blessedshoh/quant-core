@@ -70,6 +70,56 @@ def test_a_straddle_drawn_to_both_edges_is_exact_and_bounded():
     assert legs == pytest.approx(4.0, abs=1e-6)  # the straddle plus one wing past each edge
 
 
+def options_by_strike(result):
+    held = {}
+    for h in result.holdings:
+        if h.kind in ("call", "put"):
+            held.setdefault(h.strike, []).append((h.kind, h.quantity))
+    return held
+
+
+EDGE_X = np.linspace(132.5, 197.5, 53)
+
+
+@pytest.mark.parametrize(
+    "ys",
+    [
+        np.abs(EDGE_X - 165.0) - 10.0,  # straddle with wings
+        np.where(EDGE_X < 150, EDGE_X - 150, np.where(EDGE_X > 180, EDGE_X - 180, 0.0)),  # risk reversal
+        np.clip(EDGE_X - 155, 0, 20) - 8,  # call spread with a floor
+        np.maximum(0, 10 - np.abs(EDGE_X - 165)),  # tent
+        np.select([EDGE_X <= 145, EDGE_X <= 155, EDGE_X <= 175, EDGE_X <= 185], [0.0, EDGE_X - 145, 10.0, 185 - EDGE_X], 0.0),  # condor
+    ],
+    ids=["straddle", "risk-reversal", "spread-with-floor", "tent", "condor"],
+)
+def test_exact_answers_come_in_whole_contracts(ys):
+    """A call and a put at one strike are interchangeable (parity), so without a tie-break the
+    solver could return any mix of them, like 0.78 calls and 1.22 puts for a straddle."""
+    result = run(EDGE_X, ys)
+    assert result.max_error < 1e-6
+    for strike, legs in options_by_strike(result).items():
+        for _, q in legs:
+            assert abs(q - round(q)) < 1e-6, (strike, legs)
+
+
+def test_a_straddle_is_one_call_and_one_put_at_the_strike():
+    result = run(EDGE_X, np.abs(EDGE_X - 165.0) - 10.0)
+    held = {(h.kind, h.strike): round(h.quantity, 6) for h in result.holdings if h.kind in ("call", "put")}
+    assert held == {("call", 165.0): 1.0, ("put", 165.0): 1.0, ("call", 200.0): -1.0, ("put", 130.0): -1.0}
+
+
+def test_a_put_spread_below_the_market_is_built_from_puts():
+    result = run([130, 140, 150, 200], [10, 0, 0, 0])
+    assert {h.kind for h in result.holdings if h.kind in ("call", "put")} == {"put"}
+
+
+def test_a_tent_comes_out_as_an_iron_butterfly():
+    """Out-of-the-money options first: puts below the 166 spot, calls above, plus cash."""
+    result = run([130, 160, 165, 170, 200], [0, 0, 5, 0, 0])
+    held = {(h.kind, h.strike): round(h.quantity, 6) for h in result.holdings if h.kind != "cash"}
+    assert held == {("put", 160.0): 1.0, ("put", 165.0): -1.0, ("call", 165.0): -1.0, ("call", 170.0): 1.0}
+
+
 def test_a_tent_is_a_butterfly_and_costs_its_model_price():
     xs = [130, 160, 165, 170, 200]
     ys = [0, 0, 5, 0, 0]
@@ -109,11 +159,16 @@ def test_a_smile_changes_what_the_same_payoff_costs():
     assert skewed.cost > flat.cost  # negative skew makes low strikes dearer
 
 
-def test_dividends_are_respected_in_the_stock_price():
+def test_dividends_are_respected_in_what_the_drawing_costs():
+    """A line from 130 to 200, flat beyond, is 130 in cash plus a 130/200 call spread, priced
+    with the dividend yield (which lowers the calls)."""
     xs = np.array([130.0, 200.0])
     result = replicate(xs, xs, SPOT, 365, VOL, rate=RATE, div_yield=0.05, strikes=STRIKES)
-    stock = [h for h in result.holdings if h.kind == "stock"][0]
-    assert stock.price == pytest.approx(SPOT * math.exp(-0.05), rel=1e-9)
+    chain = model_chain(SPOT, 365, VOL, 0.0, 0.0, RATE, 0.05, STRIKES)
+    call = dict(zip(chain.strikes, chain.calls))
+    assert result.cost == pytest.approx(130.0 * math.exp(-RATE) + call[130.0] - call[200.0], abs=1e-6)
+    without = replicate(xs, xs, SPOT, 365, VOL, rate=RATE, strikes=STRIKES)
+    assert result.cost < without.cost
 
 
 @pytest.mark.parametrize(
