@@ -73,3 +73,7 @@ fly deploy --remote-only
 ## Conventions
 
 Time is in years (days / 365), volatility and rates are decimals, and money is positive when paid. Theta is per year, vega per 1.00 of volatility, rho per 1.00 of rate; the position-level Greeks are reported per day and per volatility point.
+
+## Licence
+
+MIT.
