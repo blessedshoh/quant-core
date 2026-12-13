@@ -15,7 +15,6 @@ new run never overlaps it. ``check`` and ``language`` are cheap and skip the slo
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 
@@ -23,12 +22,14 @@ from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
 from api.backtest_history import current
+from api.body import json_object
 from backtestlab.service import ROUTES, PayloadError, handle
 
 MAX_BODY_BYTES = 64_000
 SLOT_SECONDS = 10.0
 RUN_SECONDS = 40.0
 _POLL_SECONDS = 0.02
+RETRY = {"Retry-After": "5"}
 
 router = APIRouter(prefix="/backtest", tags=["backtest"])
 
@@ -39,41 +40,13 @@ _slot = threading.Lock()
 _runner = ThreadPoolExecutor(max_workers=1, thread_name_prefix="backtest-run")
 
 
-def _too_large(cap: int) -> HTTPException:
-    return HTTPException(status_code=413, detail=f"request body over {cap:,} bytes")
-
-
-async def _capped_body(request: Request, cap: int) -> bytes:
-    """Read the body, refusing it from its declared length or as soon as it passes the cap."""
-    declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > cap:
-        raise _too_large(cap)
-    body = bytearray()
-    async for chunk in request.stream():
-        body += chunk
-        if len(body) > cap:
-            raise _too_large(cap)
-    return bytes(body)
-
-
-async def _payload(request: Request) -> dict:
-    body = await _capped_body(request, MAX_BODY_BYTES)
-    try:
-        payload = json.loads(body)
-    except json.JSONDecodeError as error:
-        raise HTTPException(status_code=422, detail=f"request body is not JSON: {error}") from error
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=422, detail="request body must be a JSON object")
-    return payload
-
-
 async def _acquire_slot() -> None:
     """Wait up to SLOT_SECONDS for the single run slot, or answer 503."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + SLOT_SECONDS
     while not _slot.acquire(blocking=False):
         if loop.time() >= deadline:
-            raise HTTPException(status_code=503, detail="another run is in progress; try again in a few seconds")
+            raise HTTPException(status_code=503, detail="another run is in progress; try again in a few seconds", headers=RETRY)
         await asyncio.sleep(_POLL_SECONDS)
 
 
@@ -91,15 +64,15 @@ def _run_in_slot(route: str, payload: dict) -> Future:
 async def _serve(route: str, payload: dict) -> dict:
     try:
         if route != "run":
-            return dict(await run_in_threadpool(handle, route, payload, current()))
+            return dict(await run_in_threadpool(lambda: handle(route, payload, current())))
         await _acquire_slot()
         wrapped = asyncio.wrap_future(_run_in_slot(route, payload))
+        wrapped.add_done_callback(lambda done: done.cancelled() or done.exception())  # mark retrieved
         try:
             # shield: a timeout or a client that went away must not touch the running thread.
             result = await asyncio.wait_for(asyncio.shield(wrapped), RUN_SECONDS)
-        except asyncio.TimeoutError as error:
-            wrapped.add_done_callback(lambda done: done.cancelled() or done.exception())  # mark retrieved
-            raise HTTPException(status_code=503, detail=f"the run took longer than {RUN_SECONDS:g} s") from error
+        except TimeoutError as error:
+            raise HTTPException(status_code=503, detail=f"the run took longer than {RUN_SECONDS:g} s", headers=RETRY) from error
         return dict(result)
     except (PayloadError, ValueError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -118,4 +91,4 @@ async def backtest(route: str, request: Request) -> dict:
         raise HTTPException(status_code=404, detail=f"unknown route {route!r}; this API serves: {', '.join(ROUTES)}")
     if route == "language":
         raise HTTPException(status_code=405, detail="use GET for /backtest/language", headers={"Allow": "GET"})
-    return await _serve(route, await _payload(request))
+    return await _serve(route, await json_object(request, MAX_BODY_BYTES))

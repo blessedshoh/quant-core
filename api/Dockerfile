@@ -16,6 +16,8 @@ RUN pip install --no-cache-dir "bondlab @ https://github.com/blessedshoh/bondlab
 # already installed above at its own pin, so pip must not resolve a second copy.
 ARG BACKTESTLAB_VERSION=v0.1.0
 RUN pip install --no-cache-dir --no-deps "backtestlab @ https://github.com/blessedshoh/backtestlab/archive/refs/tags/${BACKTESTLAB_VERSION}.tar.gz"
+# --no-deps skips version floors, so check the whole set resolves.
+RUN pip check
 
 COPY api ./api
 

@@ -134,3 +134,27 @@ def test_check_and_language_skip_the_slot(monkeypatch):
         assert client.post("/backtest/check", json=CHECK).status_code == 200
     finally:
         backtest._slot.release()
+
+
+@pytest.mark.parametrize("url", ["/backtest/check", "/backtest/run", "/fixed-income/basics"])
+@pytest.mark.parametrize("body", [b"\xff\xfe{", b"[" * 60000], ids=["not-utf8", "too-deep"])
+def test_unparseable_bodies_are_422_on_both_routers(url, body):
+    assert client.post(url, content=body).status_code == 422
+
+
+def test_run_ending_in_422_frees_the_slot():
+    bad = {**RUN, "formula": 5}
+    assert client.post("/backtest/run", json=bad).status_code == 422
+    assert backtest._slot.acquire(blocking=False)
+    backtest._slot.release()
+
+
+def test_both_503s_carry_retry_after(monkeypatch):
+    monkeypatch.setattr(backtest, "RUN_SECONDS", 0.05)
+    monkeypatch.setattr(backtest, "handle", lambda route, payload, market: (time.sleep(0.4), {})[1])
+    slow = client.post("/backtest/run", json=RUN)
+    assert slow.status_code == 503 and slow.headers["retry-after"]
+    monkeypatch.setattr(backtest, "SLOT_SECONDS", 0.05)
+    busy = client.post("/backtest/run", json=RUN)
+    assert busy.status_code == 503 and busy.headers["retry-after"]
+    time.sleep(0.5)
