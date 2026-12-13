@@ -17,6 +17,18 @@ from backtestlab.service import handle  # noqa: E402
 
 client = TestClient(main.app)
 
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """A run starts a background top-up; here it finds the source down and keeps the bundled history."""
+    from api import backtest_history
+
+    def down(_url):
+        raise OSError("no network in tests")
+
+    monkeypatch.setattr(backtest_history, "_fetch", down)
+    monkeypatch.setattr(backtest_history, "_last_begin", None)
+
 RUN = {
     "formula": "rank(carry + rolldown)",
     "tenors": ["2 Yr", "5 Yr", "10 Yr"],

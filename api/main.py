@@ -11,8 +11,10 @@ Run locally:
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
+from collections.abc import AsyncIterator
 from typing import Literal
 
 import numpy as np
@@ -25,6 +27,7 @@ import quantcore as qc
 from quantcore import arbitrage, binomial, earnings, probability, replicate, scenarios, work
 from quantcore import chain as option_chain
 
+from api import backtest_history
 from api.backtest import router as backtest_router
 from api.fixed_income import router as fixed_income_router
 from quantcore.grid import price_axis
@@ -199,10 +202,23 @@ def _event_summary(position: qc.Position) -> EventSummary | None:
 
 # --- the app ------------------------------------------------------------------
 
+@contextlib.asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Start the backtest history's top-up in the background; start-up never waits for the network."""
+    backtest_history.maybe_refresh()
+    try:
+        yield
+    finally:
+        task = backtest_history.running_task()
+        if task is not None:
+            task.cancel()
+
+
 app = FastAPI(
     title="quantcore API",
     version=qc.__version__,
     description="Option positions priced with Black-Scholes. Stateless.",
+    lifespan=lifespan,
 )
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.add_middleware(

@@ -21,7 +21,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
-from api.backtest_history import current
+from api.backtest_history import current, maybe_refresh
 from api.body import json_object
 from backtestlab.service import ROUTES, PayloadError, handle
 
@@ -65,6 +65,7 @@ async def _serve(route: str, payload: dict) -> dict:
     try:
         if route != "run":
             return dict(await run_in_threadpool(lambda: handle(route, payload, current())))
+        maybe_refresh()  # background, at most every 6 hours; never awaited
         await _acquire_slot()
         wrapped = asyncio.wrap_future(_run_in_slot(route, payload))
         wrapped.add_done_callback(lambda done: done.cancelled() or done.exception())  # mark retrieved
