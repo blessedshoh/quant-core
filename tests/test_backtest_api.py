@@ -1,0 +1,136 @@
+"""The /backtest routes: backtestlab's JSON service behind the existing API."""
+
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+pytest.importorskip("fastapi", reason='install with: pip install -e ".[api]"')
+pytest.importorskip("backtestlab", reason="install backtestlab: pip install -e ../backtestlab")
+from fastapi.testclient import TestClient  # noqa: E402
+
+from api import backtest, main  # noqa: E402
+from api.backtest_history import current  # noqa: E402
+from backtestlab.service import handle  # noqa: E402
+
+client = TestClient(main.app)
+
+RUN = {
+    "formula": "rank(carry + rolldown)",
+    "tenors": ["2 Yr", "5 Yr", "10 Yr"],
+    "hedge": "parallel",
+    "costBp": 0.5,
+    "delay": 1,
+    "split": "2010-01-01",
+    "attempts": {"count": 0, "sharpes": []},
+}
+CHECK = {"formula": "rank(carry + rolldown)"}
+
+
+def _wire(value):
+    return json.loads(json.dumps(value))
+
+
+def test_language_and_check_answer_with_the_service_values():
+    assert client.get("/backtest/language").json() == _wire(handle("language", {}, current()))
+    assert client.post("/backtest/check", json=CHECK).json() == _wire(handle("check", CHECK, current()))
+
+
+def test_run_answers_with_the_service_values():
+    response = client.post("/backtest/run", json=RUN)
+    assert response.status_code == 200
+    assert response.json() == _wire(handle("run", RUN, current()))
+
+
+def test_run_is_served_gzip_compressed():
+    response = client.post("/backtest/run", json=RUN, headers={"Accept-Encoding": "gzip"})
+    assert response.status_code == 200
+    assert response.headers["content-encoding"] == "gzip"
+
+
+def test_bad_payload_is_422_with_the_service_message():
+    bad = {"formula": 5}
+    expected = None
+    try:
+        handle("check", bad, current())
+    except ValueError as error:
+        expected = str(error)
+    assert expected
+    response = client.post("/backtest/check", json=bad)
+    assert response.status_code == 422
+    assert response.json()["detail"] == expected
+
+
+def test_not_json_or_not_an_object_is_422():
+    assert client.post("/backtest/check", content=b"{nope").status_code == 422
+    assert client.post("/backtest/check", json=[1, 2]).status_code == 422
+
+
+def test_unknown_route_is_404():
+    assert client.post("/backtest/nope", json={}).status_code == 404
+
+
+def test_body_over_the_cap_is_413():
+    big = {"formula": "x" * (backtest.MAX_BODY_BYTES + 1)}
+    assert client.post("/backtest/check", json=big).status_code == 413
+
+
+def test_run_is_post_and_language_is_get():
+    assert client.get("/backtest/run").status_code == 405
+    assert client.post("/backtest/language", json={}).status_code == 405
+
+
+def test_second_run_waits_then_is_busy(monkeypatch):
+    monkeypatch.setattr(backtest, "SLOT_SECONDS", 0.2)
+    monkeypatch.setattr(backtest, "RUN_SECONDS", 5)
+    monkeypatch.setattr(backtest, "handle", lambda route, payload, market: (time.sleep(1.0), {"ok": True})[1])
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(client.post, "/backtest/run", json=RUN)
+        time.sleep(0.2)
+        second = pool.submit(client.post, "/backtest/run", json=RUN)
+        codes = sorted([first.result().status_code, second.result().status_code])
+        busy = second.result() if second.result().status_code == 503 else first.result()
+    assert codes == [200, 503]
+    assert "try again" in busy.json()["detail"]
+
+
+def test_slow_run_is_503(monkeypatch):
+    monkeypatch.setattr(backtest, "RUN_SECONDS", 0.1)
+    monkeypatch.setattr(backtest, "handle", lambda route, payload, market: (time.sleep(0.5), {})[1])
+    response = client.post("/backtest/run", json=RUN)
+    assert response.status_code == 503
+    assert "took longer" in response.json()["detail"]
+    time.sleep(0.6)  # let the worker thread finish so the slot is free for later tests
+
+
+def test_timed_out_run_keeps_the_slot_until_its_thread_ends(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(backtest, "RUN_SECONDS", 0.1)
+    monkeypatch.setattr(backtest, "SLOT_SECONDS", 0.2)
+    monkeypatch.setattr(backtest, "handle", lambda route, payload, market: (release.wait(10), {"ok": True})[1])
+    try:
+        assert client.post("/backtest/run", json=RUN).status_code == 503  # timed out; thread still running
+        busy = client.post("/backtest/run", json=RUN)
+        assert busy.status_code == 503 and "try again" in busy.json()["detail"]
+    finally:
+        release.set()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        monkeypatch.setattr(backtest, "RUN_SECONDS", 5)
+        if client.post("/backtest/run", json=RUN).status_code == 200:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("the slot never freed after the thread ended")
+
+
+def test_check_and_language_skip_the_slot(monkeypatch):
+    monkeypatch.setattr(backtest, "SLOT_SECONDS", 0.05)
+    assert backtest._slot.acquire(blocking=False)
+    try:
+        assert client.get("/backtest/language").status_code == 200
+        assert client.post("/backtest/check", json=CHECK).status_code == 200
+    finally:
+        backtest._slot.release()

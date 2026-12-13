@@ -25,6 +25,7 @@ import quantcore as qc
 from quantcore import arbitrage, binomial, earnings, probability, replicate, scenarios, work
 from quantcore import chain as option_chain
 
+from api.backtest import router as backtest_router
 from api.fixed_income import router as fixed_income_router
 from quantcore.grid import price_axis
 
@@ -222,6 +223,7 @@ def _rows(table: np.ndarray, digits: int) -> list[list[float]]:
 
 
 app.include_router(fixed_income_router)
+app.include_router(backtest_router)
 
 
 @app.get("/health")
