@@ -28,7 +28,7 @@ from starlette.concurrency import run_in_threadpool
 
 from api.backtest_history import current, maybe_refresh
 from api.body import json_object
-from backtestlab.service import ROUTES, PayloadError, RunTimeout, handle
+from backtestlab.service import PayloadError, RunTimeout, handle
 
 MAX_BODY_BYTES = 64_000
 SLOT_SECONDS = 10.0
@@ -95,11 +95,13 @@ async def language() -> dict:
     return await _serve("language", {})
 
 
-@router.post("/{route}")
-async def backtest(route: str, request: Request) -> dict:
-    """Check a formula or run a backtest."""
-    if route not in ROUTES:
-        raise HTTPException(status_code=404, detail=f"unknown route {route!r}; this API serves: {', '.join(ROUTES)}")
-    if route == "language":
-        raise HTTPException(status_code=405, detail="use GET for /backtest/language", headers={"Allow": "GET"})
-    return await _serve(route, await json_object(request, MAX_BODY_BYTES))
+@router.post("/check")
+async def check(request: Request) -> dict:
+    """Check a formula: read it back in words, or say where and why it does not parse."""
+    return await _serve("check", await json_object(request, MAX_BODY_BYTES))
+
+
+@router.post("/run")
+async def run(request: Request) -> dict:
+    """Run a backtest with its luck tests."""
+    return await _serve("run", await json_object(request, MAX_BODY_BYTES))

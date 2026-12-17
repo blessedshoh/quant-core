@@ -82,6 +82,7 @@ def test_not_json_or_not_an_object_is_422():
 
 def test_unknown_route_is_404():
     assert client.post("/backtest/nope", json={}).status_code == 404
+    assert client.get("/backtest/nope").status_code == 404
 
 
 def test_body_over_the_cap_is_413():
