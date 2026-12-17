@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import threading
 import time
 import urllib.request
@@ -25,7 +24,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 
 from backtestlab.market import MarketHistory
-from backtestlab.service import PayloadError, top_up
+from backtestlab.service import ContinuityError, top_up
 from backtestlab.storage import bundled_history
 
 log = logging.getLogger(__name__)
@@ -45,24 +44,6 @@ _task: asyncio.Task[None] | None = None  # kept so a running refresh is not garb
 # Wall time, not monotonic: it runs on across a machine suspend, so the throttle ends 6 hours
 # after the last refresh by the calendar. Tests replace it.
 _clock: Callable[[], float] = time.time
-
-# The two refusals of top_up's continuity check (backtestlab.service._require_overlap). They
-# hold only dates, a universe tenor label and yields printed as numbers, so their text may be
-# logged; matched whole, so a message that carries anything else logs only its type.
-_DAY = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
-_YIELD = r"-?[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?"
-_TENOR = r"(?:3 Mo|6 Mo|1 Yr|2 Yr|3 Yr|5 Yr|7 Yr|10 Yr)"
-_CONTINUITY = (
-    re.compile(
-        rf"field 'days' \((?:{_DAY}\.\.{_DAY}|no days)\) must include the stored last day {_DAY}, "
-        r"so the new days follow on without a gap"
-    ),
-    re.compile(
-        rf"field 'yields' differs from the stored history on {_DAY} at tenor '{_TENOR}': "
-        rf"stored {_YIELD}, received (?:{_YIELD}|null)"
-    ),
-)
-
 
 def current() -> MarketHistory:
     """The history every run uses. Loaded once (under a lock), then replaced only by ``refresh``."""
@@ -130,7 +111,7 @@ def _reason(error: Exception) -> str:
     """
     if isinstance(error, OSError):
         return f"{type(error).__name__}: {' '.join(str(error).split())[:100]}"
-    if isinstance(error, PayloadError) and any(p.fullmatch(str(error)) for p in _CONTINUITY):
+    if isinstance(error, ContinuityError):  # its text is only dates, a tenor label and numbers
         return f"{type(error).__name__}: {error}"
     return type(error).__name__
 

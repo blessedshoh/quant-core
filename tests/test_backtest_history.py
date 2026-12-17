@@ -194,7 +194,7 @@ def test_a_body_that_leaves_a_hole_keeps_the_history_and_logs_once(caplog):
     assert len(seen) == 1
     assert bh.current() is keep and len(keep.days) == 300
     messages = [r.getMessage() for r in caplog.records]
-    assert len(messages) == 1 and "failed" in messages[0] and "PayloadError" in messages[0]
+    assert len(messages) == 1 and "failed" in messages[0] and "ContinuityError" in messages[0]
     # the continuity refusal says why: the body's span and the stored last day it must include
     assert f"({FULL.days[310]}..{FULL.days[314]}) must include the stored last day {FULL.days[299]}" in messages[0]
 
@@ -225,19 +225,13 @@ def test_other_body_refusals_log_only_their_type(caplog):
     assert "visitor text" not in message and "12345" not in message and "yields" not in message
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "field 'days' (2026-12-01..2026-12-05) must include the stored last day 2026-11-20, "
-        "so the new days follow on without a gap and 'quoted body'",
-        "field 'yields' differs from the stored history on 2026-12-01 at tenor 'x<script>': stored 4.5, received 4.6",
-        "field 'yields' differs from the stored history on 2026-12-01 at tenor '5 Yr': stored 4.5, received abc",
-    ],
-)
-def test_a_continuity_lookalike_with_anything_else_logs_only_its_type(text):
-    from backtestlab.service import PayloadError
+def test_a_payload_error_that_reads_like_a_continuity_refusal_logs_only_its_type():
+    """Only the library's ContinuityError is logged whole; the text alone proves nothing."""
+    from backtestlab.service import ContinuityError, PayloadError
 
+    text = "field 'days' (2026-12-01..2026-12-05) must include the stored last day 2026-11-20"
     assert bh._reason(PayloadError(text)) == "PayloadError"
+    assert bh._reason(ContinuityError(text)) == f"ContinuityError: {text}"
 
 
 def test_the_throttle_runs_on_the_wall_clock():
