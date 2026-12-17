@@ -7,7 +7,9 @@ consistent history. ``refresh`` fetches the bonds site's cached ``/history.json`
 1, 2, 5 or 10 years ending on its latest stored day), logs one line with the outcome, and on
 any failure keeps what it has. It runs as a background task: from the app's lifespan at
 start-up, and from ``maybe_refresh`` (called by the ``run`` route) at most every 6 hours.
-Nothing here waits for the network on a request's path.
+The 6 hours are measured on the wall clock (``time.time``), which keeps running while the
+Fly machine is suspended; a monotonic clock may not, and a suspended process can live for
+weeks. Nothing here waits for the network on a request's path.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import threading
 import time
 import urllib.request
@@ -22,7 +25,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 
 from backtestlab.market import MarketHistory
-from backtestlab.service import top_up
+from backtestlab.service import PayloadError, top_up
 from backtestlab.storage import bundled_history
 
 log = logging.getLogger(__name__)
@@ -39,7 +42,26 @@ _history: MarketHistory | None = None
 _load_lock = threading.Lock()
 _last_begin: float | None = None  # when the last refresh began, on _clock
 _task: asyncio.Task[None] | None = None  # kept so a running refresh is not garbage-collected
-_clock: Callable[[], float] = time.monotonic  # tests replace it
+# Wall time, not monotonic: it runs on across a machine suspend, so the throttle ends 6 hours
+# after the last refresh by the calendar. Tests replace it.
+_clock: Callable[[], float] = time.time
+
+# The two refusals of top_up's continuity check (backtestlab.service._require_overlap). They
+# hold only dates, a universe tenor label and yields printed as numbers, so their text may be
+# logged; matched whole, so a message that carries anything else logs only its type.
+_DAY = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+_YIELD = r"-?[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?"
+_TENOR = r"(?:3 Mo|6 Mo|1 Yr|2 Yr|3 Yr|5 Yr|7 Yr|10 Yr)"
+_CONTINUITY = (
+    re.compile(
+        rf"field 'days' \((?:{_DAY}\.\.{_DAY}|no days)\) must include the stored last day {_DAY}, "
+        r"so the new days follow on without a gap"
+    ),
+    re.compile(
+        rf"field 'yields' differs from the stored history on {_DAY} at tenor '{_TENOR}': "
+        rf"stored {_YIELD}, received (?:{_YIELD}|null)"
+    ),
+)
 
 
 def current() -> MarketHistory:
@@ -100,9 +122,16 @@ def _extend(fetch: Callable[[str], bytes], url: str, market: MarketHistory) -> M
 
 
 def _reason(error: Exception) -> str:
-    """The error's type, plus its text only for network errors; other messages may quote the body."""
+    """The error's type, plus its text for network errors and continuity refusals only.
+
+    Other messages may quote the body, so they are not logged. A continuity refusal (the body
+    leaves a hole after the stored last day, or disagrees with it) holds only a date, a tenor
+    label and numbers, and it is what explains a stalled ``lastDay``.
+    """
     if isinstance(error, OSError):
         return f"{type(error).__name__}: {' '.join(str(error).split())[:100]}"
+    if isinstance(error, PayloadError) and any(p.fullmatch(str(error)) for p in _CONTINUITY):
+        return f"{type(error).__name__}: {error}"
     return type(error).__name__
 
 

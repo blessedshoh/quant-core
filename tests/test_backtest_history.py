@@ -195,6 +195,8 @@ def test_a_body_that_leaves_a_hole_keeps_the_history_and_logs_once(caplog):
     assert bh.current() is keep and len(keep.days) == 300
     messages = [r.getMessage() for r in caplog.records]
     assert len(messages) == 1 and "failed" in messages[0] and "PayloadError" in messages[0]
+    # the continuity refusal says why: the body's span and the stored last day it must include
+    assert f"({FULL.days[310]}..{FULL.days[314]}) must include the stored last day {FULL.days[299]}" in messages[0]
 
 
 def test_a_body_whose_overlap_day_differs_is_refused(caplog):
@@ -205,6 +207,42 @@ def test_a_body_whose_overlap_day_differs_is_refused(caplog):
         asyncio.run(bh.refresh(lambda _url: json.dumps(body).encode(), today=FULL.days[302] + timedelta(days=1)))
     assert bh.current() is keep
     assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert f"differs from the stored history on {FULL.days[299]} at tenor '5 Yr'" in message
+    assert f"stored {FULL.yields[299, 5]:g}, received {FULL.yields[299, 5] + 0.01:g}" in message
+
+
+def test_other_body_refusals_log_only_their_type(caplog):
+    """A malformed body's message may quote the body, so only the error's type is logged."""
+    keep = bh.current()
+    body = json.loads(body_for(299, 303))
+    body["yields"][1][5] = "visitor text 12345"
+    with caplog.at_level(logging.INFO, logger=bh.__name__):
+        asyncio.run(bh.refresh(lambda _url: json.dumps(body).encode(), today=FULL.days[302] + timedelta(days=1)))
+    assert bh.current() is keep
+    message = caplog.records[0].getMessage()
+    assert ", PayloadError; keeping" in message
+    assert "visitor text" not in message and "12345" not in message and "yields" not in message
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "field 'days' (2026-12-01..2026-12-05) must include the stored last day 2026-11-20, "
+        "so the new days follow on without a gap and 'quoted body'",
+        "field 'yields' differs from the stored history on 2026-12-01 at tenor 'x<script>': stored 4.5, received 4.6",
+        "field 'yields' differs from the stored history on 2026-12-01 at tenor '5 Yr': stored 4.5, received abc",
+    ],
+)
+def test_a_continuity_lookalike_with_anything_else_logs_only_its_type(text):
+    from backtestlab.service import PayloadError
+
+    assert bh._reason(PayloadError(text)) == "PayloadError"
+
+
+def test_the_throttle_runs_on_the_wall_clock():
+    """Wall time runs on while a Fly machine is suspended; a monotonic clock may stand still."""
+    assert bh._clock is time.time
 
 
 def test_a_trickling_response_is_cut_off(monkeypatch):
