@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from api import backtest, main  # noqa: E402
 from api.backtest_history import current  # noqa: E402
-from backtestlab.service import handle  # noqa: E402
+from backtestlab.service import RunTimeout, handle  # noqa: E402
 
 client = TestClient(main.app)
 
@@ -97,7 +97,7 @@ def test_run_is_post_and_language_is_get():
 def test_second_run_waits_then_is_busy(monkeypatch):
     monkeypatch.setattr(backtest, "SLOT_SECONDS", 0.2)
     monkeypatch.setattr(backtest, "RUN_SECONDS", 5)
-    monkeypatch.setattr(backtest, "handle", lambda route, payload, market: (time.sleep(1.0), {"ok": True})[1])
+    monkeypatch.setattr(backtest, "handle", lambda route, payload, market, deadline=None: (time.sleep(1.0), {"ok": True})[1])
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(client.post, "/backtest/run", json=RUN)
         time.sleep(0.2)
@@ -110,7 +110,7 @@ def test_second_run_waits_then_is_busy(monkeypatch):
 
 def test_slow_run_is_503(monkeypatch):
     monkeypatch.setattr(backtest, "RUN_SECONDS", 0.1)
-    monkeypatch.setattr(backtest, "handle", lambda route, payload, market: (time.sleep(0.5), {})[1])
+    monkeypatch.setattr(backtest, "handle", lambda route, payload, market, deadline=None: (time.sleep(0.5), {})[1])
     response = client.post("/backtest/run", json=RUN)
     assert response.status_code == 503
     assert "took longer" in response.json()["detail"]
@@ -121,7 +121,7 @@ def test_timed_out_run_keeps_the_slot_until_its_thread_ends(monkeypatch):
     release = threading.Event()
     monkeypatch.setattr(backtest, "RUN_SECONDS", 0.1)
     monkeypatch.setattr(backtest, "SLOT_SECONDS", 0.2)
-    monkeypatch.setattr(backtest, "handle", lambda route, payload, market: (release.wait(10), {"ok": True})[1])
+    monkeypatch.setattr(backtest, "handle", lambda route, payload, market, deadline=None: (release.wait(10), {"ok": True})[1])
     try:
         assert client.post("/backtest/run", json=RUN).status_code == 503  # timed out; thread still running
         busy = client.post("/backtest/run", json=RUN)
@@ -163,10 +163,43 @@ def test_run_ending_in_422_frees_the_slot():
 
 def test_both_503s_carry_retry_after(monkeypatch):
     monkeypatch.setattr(backtest, "RUN_SECONDS", 0.05)
-    monkeypatch.setattr(backtest, "handle", lambda route, payload, market: (time.sleep(0.4), {})[1])
+    monkeypatch.setattr(backtest, "handle", lambda route, payload, market, deadline=None: (time.sleep(0.4), {})[1])
     slow = client.post("/backtest/run", json=RUN)
     assert slow.status_code == 503 and slow.headers["retry-after"]
     monkeypatch.setattr(backtest, "SLOT_SECONDS", 0.05)
     busy = client.post("/backtest/run", json=RUN)
     assert busy.status_code == 503 and busy.headers["retry-after"]
     time.sleep(0.5)
+
+
+def test_a_run_the_library_stops_is_503_and_frees_the_slot_at_once(monkeypatch):
+    seen = []
+
+    def stopped(route, payload, market, deadline=None):
+        seen.append(deadline - time.monotonic())
+        raise RunTimeout("the run passed its time limit by 0.10 s and was stopped")
+
+    monkeypatch.setattr(backtest, "handle", stopped)
+    response = client.post("/backtest/run", json=RUN)
+    assert response.status_code == 503
+    assert response.json()["detail"] == f"the run took longer than {backtest.RUN_SECONDS:g} s"
+    assert response.headers["retry-after"] == "5"
+    assert 0 < seen[0] <= backtest.RUN_SECONDS  # handle got a monotonic deadline RUN_SECONDS away
+    assert backtest._slot.acquire(blocking=False)  # free now, not after RUN_SECONDS
+    backtest._slot.release()
+
+
+def test_a_heavy_run_stops_at_its_deadline(monkeypatch):
+    """The real library stops a run that would take about a minute, and the slot is free after."""
+    monkeypatch.setattr(backtest, "RUN_SECONDS", 1.0)
+    heavy = "+".join(f"ts_rank({f},{2520 - k})" for k, f in enumerate(("yield", "carry", "rolldown", "slope", "level", "curvature")))
+    payload = {**RUN, "formula": heavy, "tenors": ["3 Mo", "6 Mo", "1 Yr", "2 Yr", "3 Yr", "5 Yr", "7 Yr", "10 Yr"], "hedge": "parallel_slope"}
+    started = time.monotonic()
+    response = client.post("/backtest/run", json=payload)
+    assert response.status_code == 503 and "took longer" in response.json()["detail"]
+    end = time.monotonic() + 10
+    while not backtest._slot.acquire(blocking=False):
+        assert time.monotonic() < end, "the slot never freed"
+        time.sleep(0.05)
+    backtest._slot.release()
+    assert time.monotonic() - started < 10  # stopped by the library, not left running for a minute

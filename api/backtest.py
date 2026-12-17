@@ -7,15 +7,20 @@ service's named errors to HTTP 422.
 
 A ``run`` takes seconds of CPU and the machine is small, so runs are serialised: one at a
 time, a waiting request gives up after ``SLOT_SECONDS`` (503), and a run that passes
-``RUN_SECONDS`` is answered with 503. Python cannot stop a thread, so a timed-out run keeps
-going in the background; the slot is released only by the thread's own done-callback, so a
-new run never overlaps it. ``check`` and ``language`` are cheap and skip the slot.
+``RUN_SECONDS`` is answered with 503. The run itself stops there: ``handle`` gets a
+``time.monotonic()`` deadline ``RUN_SECONDS`` away, checked before every formula node and
+inside the luck tests' loops, and raises ``RunTimeout`` within about one operator's time of
+it, which frees the slot. ``asyncio.wait_for`` stays as the backstop: Python cannot stop a
+thread, so a run that overshoots keeps going in the background; the slot is released only by
+the thread's own done-callback, so a new run never overlaps it. ``check`` and ``language``
+are cheap and skip the slot.
 """
 
 from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
 from fastapi import APIRouter, HTTPException, Request
@@ -23,7 +28,7 @@ from starlette.concurrency import run_in_threadpool
 
 from api.backtest_history import current, maybe_refresh
 from api.body import json_object
-from backtestlab.service import ROUTES, PayloadError, handle
+from backtestlab.service import ROUTES, PayloadError, RunTimeout, handle
 
 MAX_BODY_BYTES = 64_000
 SLOT_SECONDS = 10.0
@@ -50,10 +55,15 @@ async def _acquire_slot() -> None:
         await asyncio.sleep(_POLL_SECONDS)
 
 
+def _too_long() -> HTTPException:
+    return HTTPException(status_code=503, detail=f"the run took longer than {RUN_SECONDS:g} s", headers=RETRY)
+
+
 def _run_in_slot(route: str, payload: dict) -> Future:
     """Start the run in the worker; the slot is released when the thread really finishes."""
+    deadline = time.monotonic() + RUN_SECONDS  # the library stops the run here
     try:
-        future = _runner.submit(lambda: handle(route, payload, current()))
+        future = _runner.submit(lambda: handle(route, payload, current(), deadline=deadline))
     except BaseException:
         _slot.release()
         raise
@@ -72,8 +82,8 @@ async def _serve(route: str, payload: dict) -> dict:
         try:
             # shield: a timeout or a client that went away must not touch the running thread.
             result = await asyncio.wait_for(asyncio.shield(wrapped), RUN_SECONDS)
-        except TimeoutError as error:
-            raise HTTPException(status_code=503, detail=f"the run took longer than {RUN_SECONDS:g} s", headers=RETRY) from error
+        except (TimeoutError, RunTimeout) as error:  # the backstop, or the library's own stop
+            raise _too_long() from error
         return dict(result)
     except (PayloadError, ValueError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
