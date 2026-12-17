@@ -9,11 +9,10 @@ single request can hold the shared API's CPU for long.
 
 from __future__ import annotations
 
-import json
-
 from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+from api.body import json_object
 from bondlab.ui.payloads import PayloadError
 from bondlab.ui.service import handle
 
@@ -26,35 +25,12 @@ MAX_BODY_BYTES_BY_ROUTE = {"pca": 250_000}
 router = APIRouter(prefix="/fixed-income", tags=["fixed income"])
 
 
-def _too_large(cap: int) -> HTTPException:
-    return HTTPException(status_code=413, detail=f"request body over {cap:,} bytes")
-
-
-async def _capped_body(request: Request, cap: int) -> bytes:
-    """Read the body, refusing it from its declared length or as soon as it passes the cap."""
-    declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > cap:
-        raise _too_large(cap)
-    body = bytearray()
-    async for chunk in request.stream():
-        body += chunk
-        if len(body) > cap:
-            raise _too_large(cap)
-    return bytes(body)
-
-
 @router.post("/{route}")
 async def fixed_income(route: str, request: Request) -> dict:
     """Run one fixed income lab route. Rates in percent, spreads in basis points."""
     if route not in ROUTES:
         raise HTTPException(status_code=404, detail=f"unknown route {route!r}; this API serves: {', '.join(ROUTES)}")
-    body = await _capped_body(request, MAX_BODY_BYTES_BY_ROUTE.get(route, MAX_BODY_BYTES))
-    try:
-        payload = json.loads(body)
-    except json.JSONDecodeError as error:
-        raise HTTPException(status_code=422, detail=f"request body is not JSON: {error}") from error
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=422, detail="request body must be a JSON object")
+    payload = await json_object(request, MAX_BODY_BYTES_BY_ROUTE.get(route, MAX_BODY_BYTES))
     try:
         result = await run_in_threadpool(handle, route, payload)
     except (PayloadError, ValueError) as error:
