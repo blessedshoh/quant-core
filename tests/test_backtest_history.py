@@ -4,7 +4,8 @@ import asyncio
 import dataclasses
 import json
 import logging
-from datetime import date, timedelta
+import time
+from datetime import date, datetime, timedelta
 from urllib.error import URLError
 
 import pytest
@@ -20,6 +21,7 @@ from backtestlab.market import MarketHistory  # noqa: E402
 from backtestlab.storage import bundled_history  # noqa: E402
 
 FULL = bundled_history()
+REAL_FETCH = bh._fetch
 LABELS = ["3 Mo", "6 Mo", "1 Yr", "2 Yr", "3 Yr", "5 Yr", "7 Yr", "10 Yr", "20 Yr", "30 Yr"]
 
 
@@ -57,7 +59,7 @@ def test_top_up_appends_new_days():
 
     def fetch(url):
         seen.append(url)
-        return body_for(290, 303)
+        return body_for(290, 303)  # includes the stored last day (index 299)
 
     before = bh.current()
     assert len(before.days) == 300
@@ -83,17 +85,34 @@ def test_top_up_appends_new_days():
     ],
 )
 def test_start_up_survives_a_dead_source(bad, monkeypatch, caplog):
-    def fetch(_url):
+    calls = []
+
+    def fetch(url):
+        calls.append(url)
         if isinstance(bad, Exception):
             raise bad
         return bad
 
+    class FixedNow:
+        @staticmethod
+        def now(tz):
+            return datetime.combine(FULL.days[-1] + timedelta(days=2), datetime.min.time(), tzinfo=tz)
+
+    monkeypatch.setattr(bh, "datetime", FixedNow)  # the start-up refresh asks for today's date
+    monkeypatch.setattr(bh, "_history", FULL)
     monkeypatch.setattr(bh, "_fetch", fetch)
     keep = bh.current()
     with caplog.at_level(logging.INFO, logger=bh.__name__), TestClient(main.app) as client:
         assert client.get("/health").status_code == 200
+        deadline = time.monotonic() + 10
+        while bh.running_task() is not None and time.monotonic() < deadline:
+            time.sleep(0.01)  # let the start-up refresh finish before the lifespan can cancel it
+        assert bh.running_task() is None
+    assert len(calls) == 1  # the stub really was called, once
     assert bh.current() is keep
-    assert not any("junk" in r.getMessage() or "<html>" in r.getMessage() for r in caplog.records)
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 1 and "failed" in messages[0]
+    assert not any(text in messages[0] for text in ("<html>", "[1, 2]", "junk", "tenors"))
 
 
 def test_a_failed_refresh_is_logged_on_one_line(caplog):
@@ -118,8 +137,6 @@ def test_health_answers_while_the_source_hangs(monkeypatch):
         raise URLError("late")
 
     monkeypatch.setattr(bh, "_fetch", slow)
-    import time
-
     started = time.monotonic()
     try:
         with TestClient(main.app) as client:
@@ -142,13 +159,12 @@ def test_window_choice(gap_days, years):
 
 def test_window_choice_edges():
     today = date(2026, 12, 13)
-    # the window must start on or before the day after the stored last day
-    assert bh.choose_years(date(2025, 12, 12), today) == 1  # starts 2025-12-13 == last + 1
-    assert bh.choose_years(date(2025, 12, 11), today) == 2  # one day too far for 1 year
-    assert bh.choose_years(today - timedelta(days=365 * 10 + 5), today) is None
+    # the window must start on or before the stored last day itself
+    assert bh.choose_years(date(2025, 12, 13), today) == 1  # the window starts on the stored last day
+    assert bh.choose_years(date(2025, 12, 12), today) == 2  # one day short of last: the window must include it
     assert bh.choose_years(date(2016, 12, 13), today) == 10
-    assert bh.choose_years(date(2016, 12, 12), today) == 10  # starts 2016-12-13 == last + 1
-    assert bh.choose_years(date(2016, 12, 11), today) is None
+    assert bh.choose_years(date(2016, 12, 12), today) is None  # 10 years and a day: nothing fetched
+    assert bh.choose_years(today - timedelta(days=365 * 10 + 5), today) is None
     assert bh.choose_years(date(2024, 2, 28), date(2028, 2, 29)) == 5  # 29 Feb steps back to 28 Feb
 
 
@@ -163,6 +179,71 @@ def test_refresh_fetches_the_chosen_window(gap_years, years):
 
     asyncio.run(bh.refresh(fetch, today=today))
     assert seen == [f"{bh.BONDS_HISTORY_URL}?years={years}"]
+
+
+def test_a_body_that_leaves_a_hole_keeps_the_history_and_logs_once(caplog):
+    keep = bh.current()
+    seen = []
+
+    def fetch(url):
+        seen.append(url)
+        return body_for(310, 315)  # starts weeks after the stored last day: a hole
+
+    with caplog.at_level(logging.INFO, logger=bh.__name__):
+        asyncio.run(bh.refresh(fetch, today=FULL.days[314] + timedelta(days=1)))
+    assert len(seen) == 1
+    assert bh.current() is keep and len(keep.days) == 300
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 1 and "failed" in messages[0] and "PayloadError" in messages[0]
+
+
+def test_a_body_whose_overlap_day_differs_is_refused(caplog):
+    keep = bh.current()
+    body = json.loads(body_for(299, 303))
+    body["yields"][0][5] += 0.01
+    with caplog.at_level(logging.INFO, logger=bh.__name__):
+        asyncio.run(bh.refresh(lambda _url: json.dumps(body).encode(), today=FULL.days[302] + timedelta(days=1)))
+    assert bh.current() is keep
+    assert len(caplog.records) == 1
+
+
+def test_a_trickling_response_is_cut_off(monkeypatch):
+    clock = [0.0]
+
+    class Slow:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self, _n):
+            clock[0] += 8.0
+            return b"x"
+
+    monkeypatch.setattr(bh.urllib.request, "urlopen", lambda *_a, **_k: Slow())
+    monkeypatch.setattr(bh.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bh, "_fetch", REAL_FETCH)
+    with pytest.raises(TimeoutError):
+        bh._fetch("https://example.invalid/history.json")
+    assert clock[0] <= 40.0
+
+
+def test_an_oversized_response_is_refused(monkeypatch):
+    class Big:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self, n):
+            return b"x" * n
+
+    monkeypatch.setattr(bh.urllib.request, "urlopen", lambda *_a, **_k: Big())
+    monkeypatch.setattr(bh, "_fetch", REAL_FETCH)
+    with pytest.raises(ValueError, match="longer than"):
+        bh._fetch("https://example.invalid/history.json")
 
 
 def test_a_gap_of_eleven_years_fetches_nothing_and_logs(caplog):

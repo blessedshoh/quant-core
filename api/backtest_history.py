@@ -32,6 +32,7 @@ WINDOW_YEARS = (1, 2, 5, 10)
 FETCH_SECONDS = 20.0
 REFRESH_EVERY_SECONDS = 6 * 3600.0
 MAX_BODY_BYTES = 8_000_000
+_CHUNK_BYTES = 64_000
 USER_AGENT = "blessedshoh-api"
 
 _history: MarketHistory | None = None
@@ -62,57 +63,77 @@ def window_start(day: date, years: int) -> date:
 
 
 def choose_years(last: date, today: date) -> int | None:
-    """The smallest of 1, 2, 5, 10 whose window, ending today, starts on or before the day after ``last``.
+    """The smallest of 1, 2, 5, 10 whose window, ending today, starts on or before ``last``.
 
     The bonds site's window ends on its latest stored day (about today) and reaches ``years``
-    back. None when even 10 years does not reach the day after ``last``.
+    back, so a window that starts on or before ``last`` includes the stored last day: the
+    overlap ``top_up`` needs to know the new days follow on. None when even 10 years does
+    not reach ``last``.
     """
-    need = last + timedelta(days=1)
     for years in WINDOW_YEARS:
-        if window_start(today, years) <= need:
+        if window_start(today, years) <= last:
             return years
     return None
 
 
 def _fetch(url: str) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})  # noqa: S310
-    with urllib.request.urlopen(request, timeout=FETCH_SECONDS) as response:  # noqa: S310
-        body: bytes = response.read(MAX_BODY_BYTES + 1)
-    if len(body) > MAX_BODY_BYTES:
-        msg = f"the history body is longer than {MAX_BODY_BYTES} bytes"
-        raise ValueError(msg)
-    return body
+    """GET ``url``; the whole fetch (connect and body) must end within FETCH_SECONDS, and fit MAX_BODY_BYTES."""
+    deadline = time.monotonic() + FETCH_SECONDS
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=FETCH_SECONDS) as response:
+        chunks: list[bytes] = []
+        size = 0
+        while chunk := response.read(_CHUNK_BYTES):
+            size += len(chunk)
+            if size > MAX_BODY_BYTES:
+                msg = f"the history body is longer than {MAX_BODY_BYTES} bytes"
+                raise ValueError(msg)
+            if time.monotonic() > deadline:
+                msg = f"the history body did not arrive within {FETCH_SECONDS:g} s"
+                raise TimeoutError(msg)
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _extend(fetch: Callable[[str], bytes], url: str, market: MarketHistory) -> MarketHistory:
     return top_up(market, json.loads(fetch(url)))
 
 
+def _reason(error: Exception) -> str:
+    """The error's type, plus its text only for network errors; other messages may quote the body."""
+    if isinstance(error, OSError):
+        return f"{type(error).__name__}: {' '.join(str(error).split())[:100]}"
+    return type(error).__name__
+
+
 async def refresh(fetch: Callable[[str], bytes] | None = None, today: date | None = None) -> None:
-    """Top the history up from the bonds site; log the outcome on one line and keep the old history on any error."""
+    """Top the history up from the bonds site; one log line per outcome, the old history kept on any error."""
     global _history, _last_begin
     _last_begin = _clock()
-    fetch = _fetch if fetch is None else fetch
-    today = datetime.now(UTC).date() if today is None else today
-    market = current()
-    last = market.days[-1]
-    gap = (today - last).days
-    years = choose_years(last, today)
-    if gap <= 0:
-        log.info("history top-up: last day %s, gap %d days, nothing to fetch", last, gap)
-        return
-    if years is None:
-        log.warning("history top-up: last day %s, gap %d days is more than 10 years, nothing fetched", last, gap)
-        return
-    url = f"{BONDS_HISTORY_URL}?years={years}"
+    gap: int | None = None
+    years: int | None = None
     try:
-        extended = await asyncio.to_thread(_extend, fetch, url, market)
-    except Exception as error:  # noqa: BLE001  any failure keeps the stored history
-        reason = " ".join(str(error).split())[:200]
-        log.warning("history top-up failed: gap %d days, years=%d, %s: %s; keeping %s", gap, years, type(error).__name__, reason, last)
+        fetch = _fetch if fetch is None else fetch
+        today = datetime.now(UTC).date() if today is None else today
+        market = current()
+        last = market.days[-1]
+        gap = (today - last).days
+        if gap <= 0:
+            log.info("history top-up: last day %s, gap %d days, nothing to fetch", last, gap)
+            return
+        years = choose_years(last, today)
+        if years is None:
+            log.warning("history top-up: last day %s, gap %d days is more than 10 years, nothing fetched", last, gap)
+            return
+        extended = await asyncio.to_thread(_extend, fetch, f"{BONDS_HISTORY_URL}?years={years}", market)
+    except Exception as error:  # any failure keeps the stored history
+        log.warning("history top-up failed: gap %s days, years=%s, %s; keeping the stored history", gap, years, _reason(error))
         return
     _history = extended
-    log.info("history top-up: gap %d days, years=%d, added %d days, now ends %s", gap, years, len(extended.days) - len(market.days), extended.days[-1])
+    log.info(
+        "history top-up: gap %d days, years=%d, added %d days, now ends %s",
+        gap, years, len(extended.days) - len(market.days), extended.days[-1],
+    )
 
 
 def maybe_refresh(fetch: Callable[[str], bytes] | None = None, today: date | None = None) -> None:
